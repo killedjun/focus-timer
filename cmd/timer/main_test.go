@@ -3,7 +3,10 @@
 package main
 
 import (
+	"path/filepath"
 	"testing"
+
+	"github.com/killedjun/focus-timer/internal/store"
 	"time"
 	"unsafe"
 )
@@ -55,6 +58,29 @@ func TestDelayedTickAndPauseAtZero(t *testing.T) {
 	c.start(now)
 	if !c.pause(now.Add(sessionLength+time.Hour)) || c.left != 0 || c.running {
 		t.Fatal("延迟消息导致负时间或漏掉归零")
+	}
+}
+
+func TestZeroIncrementsAndWrites(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "saves.json")
+	if err := store.Save(path, store.Saves{Total: 7}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1000, 0)
+	c := countdown{left: sessionLength}
+	c.start(now)
+	if !c.tick(now.Add(sessionLength)) {
+		t.Fatal("not finished")
+	}
+	if _, err := recordFinished(path, now.Add(sessionLength)); err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.Load(path)
+	if err != nil || s.Total != 8 || len(s.Sessions) != 1 {
+		t.Fatal(s, err)
+	}
+	if c.tick(now.Add(sessionLength + time.Second)) {
+		t.Fatal("duplicate completion")
 	}
 }
 

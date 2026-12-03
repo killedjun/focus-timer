@@ -1,6 +1,16 @@
 # FocusTimer
 
-极简 Windows 番茄钟，使用 Go 标准库 `syscall` 创建原生 Win32 窗口，零第三方依赖。
+极简 Windows 番茄钟，使用 Go 标准库 `syscall` 创建原生 Win32 窗口。v0.2.0 仅依赖纯 Go 的 `github.com/google/uuid`，不使用 CGO。
+
+## v0.2.0 升级说明（从 v0.1.0 升级）
+
+- 保持安装 AppId 不变，安装到原目录即可覆盖升级，不会增加第二条卸载项。
+- 增加托盘图标：最小化隐藏到托盘，双击恢复；右键可恢复窗口、查看统计或退出。
+- 完成一个 25 分钟番茄后，生成会话 UUID 并将累计数与会话记录写入 `%APPDATA%\FocusTimer\saves.json`。
+- “统计”显示累计番茄数、今日完成数、记录明细与专注分钟数；旧数据中的 `total` 保留。
+- 新增控制台程序 `focusctl.exe`：`--help` 查看说明，`--export <路径>` 导出 CSV，完成即退出。
+- 图标以 `go:embed` 嵌入，纯 Go 资源生成器生成带 0.2.0 版本信息的 Win32 COFF 资源；不需要额外资源工具。
+- 升级、同版本覆盖安装与卸载均不会清除存档。损坏的存档会报告错误，不会用空数据覆盖。
 
 ## 使用
 
@@ -10,25 +20,32 @@
 - **重置**：停止计时并恢复 25:00。
 - 归零时显示提示；再次开始会开启新的 25 分钟。
 
-关闭窗口即退出，不写配置、存档或后台服务。
+关闭窗口即退出并移除托盘图标；最小化时仍在托盘计时。只在番茄完成时更新存档，不启动后台服务。
+
+CSV 为每条已记录会话一行，包含 ID、完成时间、专注分钟数和累计值。只有 `total` 的旧数据会导出一行累计摘要。
 
 ## 本机开发（Windows）
 
 需要 Go 1.25 或更高版本。PowerShell 中逐行执行：
 
 ```powershell
+go mod download
+go generate ./...
 go test ./...
 go build -ldflags '-H=windowsgui' -o dist\FocusTimer.exe .\cmd\timer
+go build -o dist\focusctl.exe .\cmd\focusctl
+.\dist\focusctl.exe --help
+.\dist\focusctl.exe --export .\out\focus.csv
 .\scripts\build-local.ps1 -NoLaunch
 ```
 
-不带 `-NoLaunch` 时脚本会启动窗口。`assets/` 可选，缺失时自动跳过。
+不带 `-NoLaunch` 时脚本会启动窗口，等待 2 秒后结束该进程，不让它常驻。脚本拷贝 `assets/` 时保留缺失自动跳过的容错，但图标资源生成必须成功，不会静默跳过。
 
 ## 发版
 
 推送 `v*` annotated tag 后，`windows-release` 在 Windows runner 上测试、编译和生成 Inno Setup 安装包。
 
-Release 交付物为 `FocusTimer-setup-<版本>.exe` 与 `SHA256SUMS.txt`。清单格式为 `文件名  SHA256`，只包含安装包。
+Release 产物为 `FocusTimer-setup-<版本>.exe`、`FocusTimer.exe`、`focusctl.exe` 与 `SHA256SUMS.txt`。清单格式为 `文件名  SHA256`，逐行列出全部三个 exe。最终用户交付安装包和清单，不用独立主程序替代安装包。
 
 `dist/FocusTimer.exe` 是本机主程序，不是安装包；`dist/` 与 `out/` 不提交。
 未配置签名证书时两个签名步骤按预期跳过，未签名安装包仍可发布。

@@ -25,7 +25,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.25"
-          cache: false
+          cache: true
 
       - name: 解析版本号
         run: |
@@ -50,6 +50,13 @@ jobs:
           go build -trimpath -ldflags "-s -w -H=windowsgui" `
             -o dist\FocusTimer.exe .\cmd\timer
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go build -trimpath -ldflags "-s -w" -o dist\focusctl.exe .\cmd\focusctl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\dist\focusctl.exe --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-Item dist\FocusTimer.exe).VersionInfo.FileVersion -ne '0.2.0.0') { throw 'GUI 版本资源不符' }
+          if (-not (Test-Path cmd\timer\resources_windows_amd64.syso)) { throw '缺 syso' }
+          if (-not (Test-Path assets\icon.ico)) { throw '缺 icon.ico' }
 
       - name: 组装 staging（资源/许可/说明必须同包）
         run: |
@@ -107,6 +114,7 @@ jobs:
             '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$dir",'/TASKS=desktopicon' -Wait -PassThru
           if ($install.ExitCode -ne 0) { throw "安装退出码：$($install.ExitCode)" }
           if (-not (Test-Path "$dir\FocusTimer.exe")) { throw '装完缺主程序' }
+          if (-not (Test-Path "$dir\focusctl.exe")) { throw '装完缺 CLI' }
           if (-not (Test-Path "$dir\LICENSE")) { throw '许可证没进包' }
           if ((Test-Path 'dist\assets') -and -not (Test-Path "$dir\assets")) { throw '资源没进包' }
           $unins = Get-ChildItem $dir -Filter 'unins*.exe' | Select-Object -First 1
@@ -125,9 +133,11 @@ jobs:
 
       - name: 生成 SHA256 校验清单
         run: |
-          $setup = Get-Item "dist\FocusTimer-setup-$env:APP_VERSION.exe"
-          $h = (Get-FileHash $setup.FullName -Algorithm SHA256).Hash
-          "$($setup.Name)  $h" | Out-File dist\SHA256SUMS.txt -Encoding utf8
+          $lines = Get-ChildItem dist -Filter *.exe | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash
+            "$($_.Name)  $h"
+          }
+          $lines | Out-File dist\SHA256SUMS.txt -Encoding utf8
 
       - uses: actions/upload-artifact@v4
         with:
@@ -142,6 +152,8 @@ jobs:
         run: |
           $assets = @(
             (Resolve-Path "dist\FocusTimer-setup-$env:APP_VERSION.exe").Path,
+            (Resolve-Path "dist\FocusTimer.exe").Path,
+            (Resolve-Path "dist\focusctl.exe").Path,
             (Resolve-Path "dist\SHA256SUMS.txt").Path
           )
           gh release create "${{ github.ref_name }}" $assets `

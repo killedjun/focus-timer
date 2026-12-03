@@ -3,13 +3,19 @@
 package main
 
 import (
+	"encoding/binary"
 	"fmt"
+
+	"github.com/killedjun/focus-timer/assets"
+	"github.com/killedjun/focus-timer/internal/store"
 	"os"
 	"runtime"
 	"syscall"
 	"time"
 	"unsafe"
 )
+
+//go:generate go run ../../scripts/winres -root ../..
 
 const (
 	sessionLength = 25 * time.Minute
@@ -25,6 +31,10 @@ const (
 	resetID       = 103
 	displayID     = 104
 	timerID       = 1
+	statsID       = 105
+	trayMessage   = 0x8001
+	restoreID     = 201
+	exitID        = 202
 )
 
 var (
@@ -56,6 +66,26 @@ var (
 	pauseButton      uintptr
 	fonts            []uintptr
 	clock            = countdown{left: sessionLength}
+	shell32          = syscall.NewLazyDLL("shell32.dll")
+	shellNotifyIcon  = shell32.NewProc("Shell_NotifyIconW")
+	createIcon       = user32.NewProc("CreateIconFromResourceEx")
+	destroyIcon      = user32.NewProc("DestroyIcon")
+	setForeground    = user32.NewProc("SetForegroundWindow")
+	createPopupMenu  = user32.NewProc("CreatePopupMenu")
+	appendMenu       = user32.NewProc("AppendMenuW")
+	trackPopupMenu   = user32.NewProc("TrackPopupMenu")
+	destroyMenu      = user32.NewProc("DestroyMenu")
+	getCursorPos     = user32.NewProc("GetCursorPos")
+	destroyWindow    = user32.NewProc("DestroyWindow")
+	createMutex      = kernel32.NewProc("CreateMutexW")
+	closeHandle      = kernel32.NewProc("CloseHandle")
+	findWindow       = user32.NewProc("FindWindowW")
+	registerMessage  = user32.NewProc("RegisterWindowMessageW")
+	tray             notifyIconData
+	icon             uintptr
+	taskbarCreated   uintptr
+	savePath         string
+	statistics       store.Saves
 )
 
 type countdown struct {
@@ -145,15 +175,98 @@ func render() {
 	}
 }
 
+type notifyIconData struct {
+	Size                uint32
+	Window              uintptr
+	ID, Flags, Callback uint32
+	Icon                uintptr
+	Tip                 [128]uint16
+	State, StateMask    uint32
+	Info                [256]uint16
+	Timeout             uint32
+	InfoTitle           [64]uint16
+	InfoFlags           uint32
+	GUID                [16]byte
+	BalloonIcon         uintptr
+}
+
+func showReport(window uintptr) {
+	s, err := store.Load(savePath)
+	if err != nil {
+		messageBox.Call(window, uintptr(unsafe.Pointer(utf16(err.Error()))), uintptr(unsafe.Pointer(utf16("存档错误"))), 0x10)
+		return
+	}
+	statistics = s
+	messageBox.Call(window, uintptr(unsafe.Pointer(utf16(statistics.Report(time.Now())))), uintptr(unsafe.Pointer(utf16("FocusTimer 统计报表"))), 0x40)
+}
+
+func restoreWindow(window uintptr) {
+	showWindow.Call(window, 9)
+	setForeground.Call(window)
+}
+
+func trayMenu(window uintptr) {
+	menu, _, _ := createPopupMenu.Call()
+	if menu == 0 {
+		return
+	}
+	defer destroyMenu.Call(menu)
+	for _, entry := range []struct {
+		id    uintptr
+		title string
+	}{{restoreID, "显示窗口"}, {statsID, "统计报表"}, {exitID, "退出"}} {
+		appendMenu.Call(menu, 0, entry.id, uintptr(unsafe.Pointer(utf16(entry.title))))
+	}
+	var pos point
+	getCursorPos.Call(uintptr(unsafe.Pointer(&pos)))
+	setForeground.Call(window)
+	command, _, _ := trackPopupMenu.Call(menu, 0x0102, uintptr(pos.x), uintptr(pos.y), 0, window, 0)
+	switch command {
+	case restoreID:
+		restoreWindow(window)
+	case statsID:
+		showReport(window)
+	case exitID:
+		destroyWindow.Call(window)
+	}
+}
+
+func recordFinished(path string, at time.Time) (store.Saves, error) {
+	return store.Complete(path, at)
+}
+
 func finish(window uintptr) {
 	killTimer.Call(window, timerID)
+	s, err := recordFinished(savePath, time.Now())
+	if err != nil {
+		messageBox.Call(window, uintptr(unsafe.Pointer(utf16("本次完成未能存档："+err.Error()))), uintptr(unsafe.Pointer(utf16("FocusTimer 存档错误"))), 0x10)
+	} else {
+		statistics = s
+	}
 	render()
 	messageBox.Call(window, uintptr(unsafe.Pointer(utf16("25 分钟专注结束，休息一下吧！"))),
 		uintptr(unsafe.Pointer(utf16("FocusTimer"))), 0x40)
 }
 
 func windowProc(window uintptr, msg uint32, wParam, lParam uintptr) uintptr {
+	if taskbarCreated != 0 && uintptr(msg) == taskbarCreated {
+		shellNotifyIcon.Call(0, uintptr(unsafe.Pointer(&tray)))
+		return 0
+	}
 	switch msg {
+	case 0x0005:
+		if wParam == 1 {
+			showWindow.Call(window, 0)
+		}
+		return 0
+	case trayMessage:
+		switch lParam & 0xffff {
+		case 0x0203:
+			restoreWindow(window)
+		case 0x0205:
+			trayMenu(window)
+		}
+		return 0
 	case wmCommand:
 		if wParam>>16 != 0 { // 只处理 BN_CLICKED。
 			break
@@ -177,6 +290,8 @@ func windowProc(window uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		case resetID:
 			killTimer.Call(window, timerID)
 			clock.reset()
+		case statsID:
+			showReport(window)
 		}
 		render()
 		return 0
@@ -190,6 +305,10 @@ func windowProc(window uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		}
 		return 0
 	case wmDestroy:
+		shellNotifyIcon.Call(2, uintptr(unsafe.Pointer(&tray)))
+		if icon != 0 {
+			destroyIcon.Call(icon)
+		}
 		killTimer.Call(window, timerID)
 		for _, font := range fonts {
 			deleteObject.Call(font)
@@ -212,6 +331,41 @@ func control(parent, instance uintptr, class, text string, style uintptr, x, y, 
 }
 
 func run() error {
+	mutex, _, mutexErr := createMutex.Call(0, 0, uintptr(unsafe.Pointer(utf16("Local\\FocusTimer"))))
+	if mutex == 0 {
+		return fmt.Errorf("CreateMutexW: %w", mutexErr)
+	}
+	defer closeHandle.Call(mutex)
+	if mutexErr == syscall.Errno(183) {
+		existing, _, _ := findWindow.Call(uintptr(unsafe.Pointer(utf16("FocusTimerWindow"))), 0)
+		if existing != 0 {
+			restoreWindow(existing)
+		}
+		return nil
+	}
+	var err error
+	savePath, err = store.Path()
+	if err != nil {
+		return err
+	}
+	statistics, err = store.Load(savePath)
+	if err != nil {
+		return err
+	}
+	if err := store.Save(savePath, statistics); err != nil {
+		return err
+	}
+	if len(assets.Icon) < 22 {
+		return fmt.Errorf("invalid embedded icon")
+	}
+	offset := int(binary.LittleEndian.Uint32(assets.Icon[18:22]))
+	if offset < 22 || offset >= len(assets.Icon) {
+		return fmt.Errorf("invalid icon offset")
+	}
+	icon, _, err = createIcon.Call(uintptr(unsafe.Pointer(&assets.Icon[offset])), uintptr(len(assets.Icon)-offset), 1, 0x00030000, 32, 32, 0)
+	if icon == 0 {
+		return fmt.Errorf("CreateIconFromResourceEx: %w", err)
+	}
 	instance, _, err := getModuleHandle.Call(0)
 	if instance == 0 {
 		return fmt.Errorf("GetModuleHandleW: %w", err)
@@ -219,7 +373,7 @@ func run() error {
 	cursor, _, _ := loadCursor.Call(0, 32512)
 	wc := windowClass{
 		size: uint32(unsafe.Sizeof(windowClass{})), windowProc: syscall.NewCallback(windowProc),
-		instance: instance, cursor: cursor, background: 16, className: utf16("FocusTimerWindow"),
+		instance: instance, icon: icon, smallIcon: icon, cursor: cursor, background: 16, className: utf16("FocusTimerWindow"),
 	}
 	atom, _, err := registerClassEx.Call(uintptr(unsafe.Pointer(&wc)))
 	if atom == 0 {
@@ -228,7 +382,7 @@ func run() error {
 	// 固定大小，保留标题栏、系统菜单和最小化按钮。
 	window, _, err := createWindowEx.Call(0, uintptr(unsafe.Pointer(wc.className)),
 		uintptr(unsafe.Pointer(utf16("FocusTimer"))), 0x00ca0000,
-		0x80000000, 0x80000000, 360, 230, 0, 0, instance, 0)
+		0x80000000, 0x80000000, 360, 282, 0, 0, instance, 0)
 	if window == 0 {
 		return fmt.Errorf("CreateWindowExW: %w", err)
 	}
@@ -248,10 +402,21 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	statsButton, err := control(window, instance, "BUTTON", "统计报表", wsTabStop, 26, 176, 292, 34, statsID)
+	if err != nil {
+		return err
+	}
+	tray = notifyIconData{Size: uint32(unsafe.Sizeof(notifyIconData{})), Window: window, ID: 1, Flags: 1 | 2 | 4, Callback: trayMessage, Icon: icon}
+	copy(tray.Tip[:], syscall.StringToUTF16("FocusTimer v0.2.0 — 双击显示，右键菜单"))
+	added, _, _ := shellNotifyIcon.Call(0, uintptr(unsafe.Pointer(&tray)))
+	if added == 0 {
+		return fmt.Errorf("could not add tray icon")
+	}
+	taskbarCreated, _, _ = registerMessage.Call(uintptr(unsafe.Pointer(utf16("TaskbarCreated"))))
 	for _, spec := range []struct {
 		height   uintptr
 		controls []uintptr
-	}{{56, []uintptr{display}}, {18, []uintptr{startButton, pauseButton, resetButton}}} {
+	}{{56, []uintptr{display}}, {18, []uintptr{startButton, pauseButton, resetButton, statsButton}}} {
 		font, _, _ := createFont.Call(spec.height, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0,
 			uintptr(unsafe.Pointer(utf16("Segoe UI"))))
 		if font != 0 {
