@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0 - 2026-12-04
+
+- 新增无窗口 FocusAgent.exe：回环随机端口单行 JSON IPC，支持 status/pause/resume。
+- GUI 显示守护连接状态与累计番茄数，开始/暂停向守护发送请求；守护不可达时继续独立运行。
+- focusctl 保留 CSV 导出并新增 --status。
+- 安装后启动守护并注册 FocusTimerAgent 用户级登录计划任务；卸载先删除任务、终止守护，再删除程序文件，保留用户存档。
+- 三个程序统一出包，图标资源版本更新为 0.3.0；沿用 google/uuid 和原 go.sum，没有新依赖。
+
 ## 0.2.0 - 2026-12-04
 
 - 在 v0.1.0 的同一 AppId 下覆盖升级，安装包新增 focusctl.exe。

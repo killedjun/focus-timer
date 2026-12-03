@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/csv"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/killedjun/focus-timer/internal/ipc"
 	"github.com/killedjun/focus-timer/internal/store"
 )
 
@@ -35,10 +37,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("focusctl", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	help := fs.Bool("help", false, "show help and exit")
+	status := fs.Bool("status", false, "query local FocusAgent and exit")
 	output := fs.String("export", "", "CSV output path; '-' means stdout")
 	fs.Usage = func() {
-		fmt.Fprintln(stdout, "FocusTimer v0.2.0 - CSV export")
-		fmt.Fprintln(stdout, "Usage: focusctl --help | --export <file.csv|->")
+		fmt.Fprintln(stdout, "FocusTimer v0.3.0 - CSV export and agent status")
+		fmt.Fprintln(stdout, "Usage: focusctl --help | --export <file.csv|-> | --status")
 		fmt.Fprintln(stdout, "Reads %APPDATA%/FocusTimer/saves.json; never modifies saves.")
 	}
 	if err := fs.Parse(args); err != nil {
@@ -51,7 +54,24 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fs.Usage()
 		return 0
 	}
-	if *output == "" || fs.NArg() != 0 {
+	if *status && *output == "" && fs.NArg() == 0 {
+		path, err := ipc.PortPath()
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		response, err := ipc.Call(path, "status")
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		if err := json.NewEncoder(stdout).Encode(response); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		return 0
+	}
+	if *status || *output == "" || fs.NArg() != 0 {
 		fs.Usage()
 		return 2
 	}

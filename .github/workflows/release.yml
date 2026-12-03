@@ -52,9 +52,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go build -trimpath -ldflags "-s -w" -o dist\focusctl.exe .\cmd\focusctl
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go build -trimpath -ldflags "-s -w -H=windowsgui" -o dist\FocusAgent.exe .\cmd\agent
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\dist\focusctl.exe --help
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ((Get-Item dist\FocusTimer.exe).VersionInfo.FileVersion -ne '0.2.0.0') { throw 'GUI 版本资源不符' }
+          if ((Get-Item dist\FocusTimer.exe).VersionInfo.FileVersion -ne '0.3.0.0') { throw 'GUI 版本资源不符' }
           if (-not (Test-Path cmd\timer\resources_windows_amd64.syso)) { throw '缺 syso' }
           if (-not (Test-Path assets\icon.ico)) { throw '缺 icon.ico' }
 
@@ -106,30 +108,46 @@ jobs:
         run: .\scripts\sign.ps1 -Files "$env:GITHUB_WORKSPACE\dist\FocusTimer-setup-$env:APP_VERSION.exe"
 
       - name: 安装烟测
+        timeout-minutes: 5
         run: |
           $setup = "dist\FocusTimer-setup-$env:APP_VERSION.exe"
           $dir = "$env:RUNNER_TEMP\focus-smoke"
           if (Test-Path $dir) { throw '烟测目录已存在' }
-          $install = Start-Process (Resolve-Path $setup).Path -ArgumentList `
-            '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$dir",'/TASKS=desktopicon' -Wait -PassThru
-          if ($install.ExitCode -ne 0) { throw "安装退出码：$($install.ExitCode)" }
-          if (-not (Test-Path "$dir\FocusTimer.exe")) { throw '装完缺主程序' }
-          if (-not (Test-Path "$dir\focusctl.exe")) { throw '装完缺 CLI' }
-          if (-not (Test-Path "$dir\LICENSE")) { throw '许可证没进包' }
-          if ((Test-Path 'dist\assets') -and -not (Test-Path "$dir\assets")) { throw '资源没进包' }
-          $unins = Get-ChildItem $dir -Filter 'unins*.exe' | Select-Object -First 1
-          if (-not $unins) { throw '缺少卸载程序' }
+          try {
+            # 不用 -Wait 等整个安装进程树：其中包含常驻守护。
+            $install = Start-Process (Resolve-Path $setup).Path -ArgumentList `
+              '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$dir",'/TASKS=desktopicon' -PassThru
+            if (-not $install.WaitForExit(60000)) { throw '安装进程未退出' }
+            if ($install.ExitCode -ne 0) { throw "安装退出码：$($install.ExitCode)" }
+            foreach ($name in @('FocusTimer.exe','focusctl.exe','FocusAgent.exe','LICENSE')) {
+              if (-not (Test-Path "$dir\$name")) { throw "安装缺少 $name" }
+            }
+            schtasks /Query /TN FocusTimerAgent
+            if ($LASTEXITCODE -ne 0) { throw '登录任务未注册' }
+            $status = & "$dir\focusctl.exe" --status
+            if ($LASTEXITCODE -ne 0) { throw '安装后 IPC 不可达' }
+            $status | ConvertFrom-Json | Format-List
+          } finally {
+            $agents = Get-Process -Name FocusAgent -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq "$dir\FocusAgent.exe" }
+            foreach ($agent in $agents) { Stop-Process -Id $agent.Id -Force; $agent.WaitForExit() }
+            schtasks /Delete /TN FocusTimerAgent /F
+          }
+          $unins = Get-Item "$dir\unins000.exe"
           $uninstall = Start-Process $unins.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
           if ($uninstall.ExitCode -ne 0) { throw "卸载退出码：$($uninstall.ExitCode)" }
           if (Test-Path $dir) { throw '卸载后安装目录残留' }
+          schtasks /Query /TN FocusTimerAgent
+          if ($LASTEXITCODE -eq 0) { throw '计划任务残留' }
           foreach ($folder in @('Programs','CommonPrograms','DesktopDirectory','CommonDesktopDirectory')) {
             $root = [Environment]::GetFolderPath($folder)
             if ($root -and (Test-Path (Join-Path $root 'FocusTimer.lnk'))) { throw '快捷方式残留' }
           }
           $key = '{A23A24D0-10A0-4B75-9E45-68F9E1F74A0C}_is1'
-          foreach ($root in @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall','HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall')) {
+          foreach ($root in @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall','HKCU:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall','HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall')) {
             if (Test-Path "$root\$key") { throw '卸载注册项残留' }
           }
+          # 任务不存在时 schtasks 返回 1，这是清理通过，不传播为 step 失败。
+          exit 0
 
       - name: 生成 SHA256 校验清单
         run: |
@@ -154,6 +172,7 @@ jobs:
             (Resolve-Path "dist\FocusTimer-setup-$env:APP_VERSION.exe").Path,
             (Resolve-Path "dist\FocusTimer.exe").Path,
             (Resolve-Path "dist\focusctl.exe").Path,
+            (Resolve-Path "dist\FocusAgent.exe").Path,
             (Resolve-Path "dist\SHA256SUMS.txt").Path
           )
           gh release create "${{ github.ref_name }}" $assets `

@@ -17,10 +17,12 @@ try {
   if ($LASTEXITCODE -ne 0) { throw 'GUI 编译失败' }
   go build -trimpath -ldflags '-s -w' -o dist\focusctl.exe .\cmd\focusctl
   if ($LASTEXITCODE -ne 0) { throw 'CLI 编译失败' }
+  go build -trimpath -ldflags '-s -w -H=windowsgui' -o dist\FocusAgent.exe .\cmd\agent
+  if ($LASTEXITCODE -ne 0) { throw 'Agent 编译失败' }
   .\dist\focusctl.exe --help
   if ($LASTEXITCODE -ne 0) { throw 'CLI --help 失败' }
   if (-not (Test-Path cmd\timer\resources_windows_amd64.syso)) { throw '缺少生成的 syso' }
-  if ((Get-Item dist\FocusTimer.exe).VersionInfo.FileVersion -ne '0.2.0.0') { throw '版本资源不符' }
+  if ((Get-Item dist\FocusTimer.exe).VersionInfo.FileVersion -ne '0.3.0.0') { throw '版本资源不符' }
 
   if (Test-Path assets) { Copy-Item -Recurse -Force assets dist\assets }
   Copy-Item -Force LICENSE, README.md, CHANGELOG.md dist\

@@ -84,6 +84,13 @@ func TestZeroIncrementsAndWrites(t *testing.T) {
 	}
 }
 
+func TestGUIFallbackWithoutAgentPort(t *testing.T) {
+	label := guardianText(filepath.Join(t.TempDir(), "agent.port"), 7)
+	if label != "守护：未连接  累计番茄：7" {
+		t.Fatal(label)
+	}
+}
+
 func TestWin32Layouts(t *testing.T) {
 	if unsafe.Sizeof(uintptr(0)) == 8 {
 		if unsafe.Sizeof(windowClass{}) != 80 || unsafe.Sizeof(message{}) != 48 {

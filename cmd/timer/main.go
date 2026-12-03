@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/killedjun/focus-timer/assets"
+	"github.com/killedjun/focus-timer/internal/ipc"
 	"github.com/killedjun/focus-timer/internal/store"
 	"os"
 	"runtime"
@@ -18,23 +19,25 @@ import (
 //go:generate go run ../../scripts/winres -root ../..
 
 const (
-	sessionLength = 25 * time.Minute
-	wmDestroy     = 0x0002
-	wmCommand     = 0x0111
-	wmTimer       = 0x0113
-	wmSetFont     = 0x0030
-	wsChild       = 0x40000000
-	wsVisible     = 0x10000000
-	wsTabStop     = 0x00010000
-	startID       = 101
-	pauseID       = 102
-	resetID       = 103
-	displayID     = 104
-	timerID       = 1
-	statsID       = 105
-	trayMessage   = 0x8001
-	restoreID     = 201
-	exitID        = 202
+	sessionLength   = 25 * time.Minute
+	wmDestroy       = 0x0002
+	wmCommand       = 0x0111
+	wmTimer         = 0x0113
+	wmSetFont       = 0x0030
+	wsChild         = 0x40000000
+	wsVisible       = 0x10000000
+	wsTabStop       = 0x00010000
+	startID         = 101
+	pauseID         = 102
+	resetID         = 103
+	displayID       = 104
+	timerID         = 1
+	statsID         = 105
+	trayMessage     = 0x8001
+	restoreID       = 201
+	exitID          = 202
+	guardianID      = 106
+	guardianMessage = 0x8002
 )
 
 var (
@@ -86,6 +89,9 @@ var (
 	taskbarCreated   uintptr
 	savePath         string
 	statistics       store.Saves
+	guardianLabel    uintptr
+	guardianUpdates  = make(chan string, 1)
+	postMessage      = user32.NewProc("PostMessageW")
 )
 
 type countdown struct {
@@ -164,6 +170,43 @@ func utf16(s string) *uint16 {
 	return syscall.StringToUTF16Ptr(s)
 }
 
+func guardianText(path string, total int) string {
+	response, err := ipc.Call(path, "status")
+	if err != nil {
+		return fmt.Sprintf("守护：未连接  累计番茄：%d", total)
+	}
+	return fmt.Sprintf("守护：已连接  累计番茄：%d", response.Total)
+}
+
+func sendGuardian(action string) {
+	go func() {
+		if path, err := ipc.PortPath(); err == nil {
+			_, _ = ipc.Call(path, action)
+		}
+	}()
+}
+
+func monitorGuardian(window uintptr, stop <-chan struct{}, done chan<- struct{}) {
+	defer close(done)
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	path, _ := ipc.PortPath()
+	for {
+		saves, _ := store.Load(savePath)
+		label := guardianText(path, saves.Total)
+		select {
+		case guardianUpdates <- label:
+			postMessage.Call(window, guardianMessage, 0, 0)
+		default:
+		}
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
 func render() {
 	setWindowText.Call(display, uintptr(unsafe.Pointer(utf16(clock.text()))))
 	if clock.running {
@@ -236,6 +279,7 @@ func recordFinished(path string, at time.Time) (store.Saves, error) {
 }
 
 func finish(window uintptr) {
+	sendGuardian("pause")
 	killTimer.Call(window, timerID)
 	s, err := recordFinished(savePath, time.Now())
 	if err != nil {
@@ -254,6 +298,13 @@ func windowProc(window uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		return 0
 	}
 	switch msg {
+	case guardianMessage:
+		select {
+		case label := <-guardianUpdates:
+			setWindowText.Call(guardianLabel, uintptr(unsafe.Pointer(utf16(label))))
+		default:
+		}
+		return 0
 	case 0x0005:
 		if wParam == 1 {
 			showWindow.Call(window, 0)
@@ -281,13 +332,16 @@ func windowProc(window uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 					return 0
 				}
 				clock.start(time.Now())
+				sendGuardian("resume")
 			}
 		case pauseID:
+			sendGuardian("pause")
 			killTimer.Call(window, timerID)
 			if clock.pause(time.Now()) {
 				finish(window)
 			}
 		case resetID:
+			sendGuardian("pause")
 			killTimer.Call(window, timerID)
 			clock.reset()
 		case statsID:
@@ -382,7 +436,7 @@ func run() error {
 	// 固定大小，保留标题栏、系统菜单和最小化按钮。
 	window, _, err := createWindowEx.Call(0, uintptr(unsafe.Pointer(wc.className)),
 		uintptr(unsafe.Pointer(utf16("FocusTimer"))), 0x00ca0000,
-		0x80000000, 0x80000000, 360, 282, 0, 0, instance, 0)
+		0x80000000, 0x80000000, 360, 322, 0, 0, instance, 0)
 	if window == 0 {
 		return fmt.Errorf("CreateWindowExW: %w", err)
 	}
@@ -406,8 +460,15 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	guardianLabel, err = control(window, instance, "STATIC", fmt.Sprintf("守护：未连接  累计番茄：%d", statistics.Total), 1, 14, 224, 320, 26, guardianID)
+	if err != nil {
+		return err
+	}
+	stopMonitor, monitorDone := make(chan struct{}), make(chan struct{})
+	go monitorGuardian(window, stopMonitor, monitorDone)
+	defer func() { close(stopMonitor); <-monitorDone }()
 	tray = notifyIconData{Size: uint32(unsafe.Sizeof(notifyIconData{})), Window: window, ID: 1, Flags: 1 | 2 | 4, Callback: trayMessage, Icon: icon}
-	copy(tray.Tip[:], syscall.StringToUTF16("FocusTimer v0.2.0 — 双击显示，右键菜单"))
+	copy(tray.Tip[:], syscall.StringToUTF16("FocusTimer v0.3.0 — 双击显示，右键菜单"))
 	added, _, _ := shellNotifyIcon.Call(0, uintptr(unsafe.Pointer(&tray)))
 	if added == 0 {
 		return fmt.Errorf("could not add tray icon")
@@ -416,7 +477,7 @@ func run() error {
 	for _, spec := range []struct {
 		height   uintptr
 		controls []uintptr
-	}{{56, []uintptr{display}}, {18, []uintptr{startButton, pauseButton, resetButton, statsButton}}} {
+	}{{56, []uintptr{display}}, {18, []uintptr{startButton, pauseButton, resetButton, statsButton, guardianLabel}}} {
 		font, _, _ := createFont.Call(spec.height, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0,
 			uintptr(unsafe.Pointer(utf16("Segoe UI"))))
 		if font != 0 {
