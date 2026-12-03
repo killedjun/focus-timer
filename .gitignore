@@ -1,0 +1,14 @@
+# 构建产物：本机与 CI 都会生成，绝不入库
+/dist/
+/out/
+*.exe
+*.syso
+
+# Windows 临时文件
+Thumbs.db
+Desktop.ini
+
+# 编辑器 / 工具链本地状态
+.vscode/
+.idea/
+*.log
